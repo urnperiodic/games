@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Urnperiodic Universal Save Bridge</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0a0b10;
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .card {
+      max-width: 420px;
+      padding: 20px 24px;
+      border-radius: 14px;
+      background: #121521;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      text-align: center;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      font-size: 11px;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 16px;
+      color: #ffffff;
+    }
+    p {
+      margin: 0;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">SAVE BRIDGE v1 · READY</div>
+    <h1>Urnperiodic Universal Save Bridge</h1>
+    <p>This lightweight helper lets the main portal export and restore localStorage and IndexedDB game saves hosted on this domain.</p>
+  </div>
+
+  <script>
+    (function () {
+      const BRIDGE_VERSION = 1;
+      const REQ_TYPE = 'URN_SAVE_BRIDGE_REQ';
+      const RES_TYPE = 'URN_SAVE_BRIDGE_RES';
+      const IGNORED_DB_PREFIXES = ['firebase', 'firestore'];
+
+      function isIgnoredDb(name) {
+        if (!name || typeof name !== 'string') return true;
+        const lower = name.toLowerCase();
+        return IGNORED_DB_PREFIXES.some((prefix) => lower.startsWith(prefix));
+      }
+
+      function bytesToBase64(bytes) {
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+          binary += String.fromCharCode.apply(null, slice);
+        }
+        return btoa(binary);
+      }
+
+      function base64ToBytes(b64) {
+        const binary = atob(b64);
+        const len = binary.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      const TYPED_ARRAY_CTORS = {
+        Uint8Array: Uint8Array,
+        Int8Array: Int8Array,
+        Uint8ClampedArray: Uint8ClampedArray,
+        Uint16Array: Uint16Array,
+        Int16Array: Int16Array,
+        Uint32Array: Uint32Array,
+        Int32Array: Int32Array,
+        Float32Array: Float32Array,
+        Float64Array: Float64Array,
+      };
+
+      async function serializeValue(val, depth) {
+        if (depth > 30) return null;
+        if (val === null || val === undefined) return val;
+        const t = typeof val;
+        if (t === 'string' || t === 'number' || t === 'boolean') return val;
+        if (t === 'bigint') return { __urnType: 'BigInt', value: val.toString() };
+
+        if (val instanceof Date) {
+          return { __urnType: 'Date', iso: val.toISOString() };
+        }
+        if (val instanceof RegExp) {
+          return { __urnType: 'RegExp', source: val.source, flags: val.flags };
+        }
+        if (val instanceof ArrayBuffer) {
+          return { __urnType: 'ArrayBuffer', b64: bytesToBase64(new Uint8Array(val)) };
+        }
+        if (ArrayBuffer.isView(val)) {
+          const ctorName = val.constructor && val.constructor.name ? val.constructor.name : 'Uint8Array';
+          const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+          return { __urnType: 'TypedArray', ctor: ctorName, b64: bytesToBase64(bytes) };
+        }
+        if (typeof Blob !== 'undefined' && val instanceof Blob) {
+          try {
+            const buf = await val.arrayBuffer();
+            return {
+              __urnType: 'Blob',
+              mime: val.type || '',
+              b64: bytesToBase64(new Uint8Array(buf)),
+            };
+          } catch {
+            return null;
+          }
+        }
+        if (val instanceof Map) {
+          const entries = [];
+          for (const [k, v] of val.entries()) {
+            entries.push([await serializeValue(k, depth + 1), await serializeValue(v, depth + 1)]);
+          }
+          return { __urnType: 'Map', entries };
+        }
+        if (val instanceof Set) {
+          const items = [];
+          for (const item of val.values()) {
+            items.push(await serializeValue(item, depth + 1));
+          }
+          return { __urnType: 'Set', items };
+        }
+        if (Array.isArray(val)) {
+          const arr = new Array(val.length);
+          for (let i = 0; i < val.length; i++) {
+            arr[i] = await serializeValue(val[i], depth + 1);
+          }
+          return arr;
+        }
+        if (t === 'object') {
+          const out = {};
+          const keys = Object.keys(val);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            out[k] = await serializeValue(val[k], depth + 1);
+          }
+          return out;
+        }
+        return null;
+      }
+
+      function deserializeValue(val, depth) {
+        if (depth > 30) return null;
+        if (val === null || val === undefined) return val;
+        if (typeof val !== 'object') return val;
+
+        if (val.__urnType) {
+          switch (val.__urnType) {
+            case 'BigInt':
+              return typeof BigInt === 'function' ? BigInt(val.value) : Number(val.value);
+            case 'Date':
+              return new Date(val.iso);
+            case 'RegExp':
+              return new RegExp(val.source, val.flags || '');
+            case 'ArrayBuffer':
+              return base64ToBytes(val.b64 || '').buffer;
+            case 'TypedArray': {
+              const bytes = base64ToBytes(val.b64 || '');
+              const Ctor = TYPED_ARRAY_CTORS[val.ctor] || Uint8Array;
+              return new Ctor(bytes.buffer.slice(0));
+            }
+            case 'Blob': {
+              const bytes = base64ToBytes(val.b64 || '');
+              return new Blob([bytes], { type: val.mime || '' });
+            }
+            case 'Map':
+              return new Map((val.entries || []).map(([k, v]) => [deserializeValue(k, depth + 1), deserializeValue(v, depth + 1)]));
+            case 'Set':
+              return new Set((val.items || []).map((item) => deserializeValue(item, depth + 1)));
+            default:
+              return val;
+          }
+        }
+
+        if (Array.isArray(val)) {
+          return val.map((item) => deserializeValue(item, depth + 1));
+        }
+
+        const out = {};
+        const keys = Object.keys(val);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          out[k] = deserializeValue(val[k], depth + 1);
+        }
+        return out;
+      }
+
+      function openDbExisting(name) {
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open(name);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB: ' + name));
+        });
+      }
+
+      function readStoreRecords(db, storeName) {
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(storeName, 'readonly');
+          const store = tx.objectStore(storeName);
+          const indexes = [];
+          for (let i = 0; i < store.indexNames.length; i++) {
+            const idx = store.index(store.indexNames[i]);
+            indexes.push({
+              name: idx.name,
+              keyPath: idx.keyPath,
+              unique: Boolean(idx.unique),
+              multiEntry: Boolean(idx.multiEntry),
+            });
+          }
+
+          const rawRecords = [];
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = (ev) => {
+            const cursor = ev.target.result;
+            if (cursor) {
+              rawRecords.push({ key: cursor.primaryKey, value: cursor.value });
+              cursor.continue();
+            } else {
+              resolve({
+                name: store.name,
+                keyPath: store.keyPath,
+                autoIncrement: Boolean(store.autoIncrement),
+                indexes,
+                rawRecords,
+              });
+            }
+          };
+          cursorReq.onerror = () => reject(cursorReq.error || new Error('Failed reading store: ' + storeName));
+        });
+      }
+
+      async function getStorageStats() {
+        let localStorageCount = 0;
+        let localStorageBytes = 0;
+        try {
+          localStorageCount = localStorage.length;
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            const v = localStorage.getItem(k) || '';
+            localStorageBytes += (k ? k.length : 0) + v.length;
+          }
+        } catch {}
+
+        const databases = [];
+        if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+          try {
+            const dbList = await indexedDB.databases();
+            for (const info of dbList) {
+              if (!info || !info.name || isIgnoredDb(info.name)) continue;
+              try {
+                const db = await openDbExisting(info.name);
+                const storeNames = Array.from(db.objectStoreNames || []);
+                let recordCount = 0;
+                for (const sName of storeNames) {
+                  try {
+                    const count = await new Promise((res) => {
+                      const tx = db.transaction(sName, 'readonly');
+                      const r = tx.objectStore(sName).count();
+                      r.onsuccess = () => res(Number(r.result || 0));
+                      r.onerror = () => res(0);
+                    });
+                    recordCount += count;
+                  } catch {}
+                }
+                db.close();
+                databases.push({
+                  name: info.name,
+                  version: info.version || 1,
+                  stores: storeNames.length,
+                  records: recordCount,
+                });
+              } catch {
+                databases.push({
+                  name: info.name,
+                  version: info.version || 1,
+                  stores: 0,
+                  records: 0,
+                });
+              }
+            }
+          } catch {}
+        }
+
+        return {
+          origin: location.origin,
+          version: BRIDGE_VERSION,
+          localStorageCount,
+          localStorageBytes,
+          databases,
+        };
+      }
+
+      async function exportAllSaves() {
+        const localStorageData = {};
+        const warnings = [];
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (key !== null) {
+              localStorageData[key] = localStorage.getItem(key);
+            }
+          }
+        } catch (err) {
+          warnings.push('Could not read localStorage: ' + (err && err.message ? err.message : String(err)));
+        }
+
+        const cookies = {};
+        try {
+          if (document.cookie) {
+            document.cookie.split(';').forEach((part) => {
+              const idx = part.indexOf('=');
+              if (idx > 0) {
+                const name = part.slice(0, idx).trim();
+                const value = part.slice(idx + 1).trim();
+                if (name) cookies[name] = value;
+              }
+            });
+          }
+        } catch {}
+
+        const indexedDBData = [];
+        let totalRecords = 0;
+
+        if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+          try {
+            const dbList = await indexedDB.databases();
+            for (const info of dbList) {
+              if (!info || !info.name || isIgnoredDb(info.name)) continue;
+              let db = null;
+              try {
+                db = await openDbExisting(info.name);
+                const stores = [];
+                const storeNames = Array.from(db.objectStoreNames || []);
+                for (const storeName of storeNames) {
+                  try {
+                    const dump = await readStoreRecords(db, storeName);
+                    const serializedRecords = [];
+                    for (let i = 0; i < dump.rawRecords.length; i++) {
+                      const rec = dump.rawRecords[i];
+                      serializedRecords.push({
+                        key: await serializeValue(rec.key, 0),
+                        value: await serializeValue(rec.value, 0),
+                      });
+                    }
+                    totalRecords += serializedRecords.length;
+                    stores.push({
+                      name: dump.name,
+                      keyPath: dump.keyPath,
+                      autoIncrement: dump.autoIncrement,
+                      indexes: dump.indexes,
+                      records: serializedRecords,
+                    });
+                  } catch (storeErr) {
+                    warnings.push('Skipped store ' + info.name + '/' + storeName + ': ' + (storeErr && storeErr.message ? storeErr.message : String(storeErr)));
+                  }
+                }
+                indexedDBData.push({
+                  name: info.name,
+                  version: db.version || info.version || 1,
+                  stores,
+                });
+              } catch (dbErr) {
+                warnings.push('Skipped database ' + info.name + ': ' + (dbErr && dbErr.message ? dbErr.message : String(dbErr)));
+              } finally {
+                if (db) {
+                  try { db.close(); } catch {}
+                }
+              }
+            }
+          } catch (err) {
+            warnings.push('Could not enumerate IndexedDB: ' + (err && err.message ? err.message : String(err)));
+          }
+        }
+
+        return {
+          origin: location.origin,
+          exportedAt: Date.now(),
+          bridgeVersion: BRIDGE_VERSION,
+          localStorage: localStorageData,
+          cookies,
+          indexedDB: indexedDBData,
+          stats: {
+            localStorageKeys: Object.keys(localStorageData).length,
+            cookieCount: Object.keys(cookies).length,
+            databases: indexedDBData.length,
+            records: totalRecords,
+          },
+          warnings,
+        };
+      }
+
+      async function restoreIndexedDb(dbDump, mode) {
+        if (!dbDump || !dbDump.name || isIgnoredDb(dbDump.name)) {
+          return { records: 0, warning: null };
+        }
+        const stores = Array.isArray(dbDump.stores) ? dbDump.stores : [];
+
+        let existingVersion = 0;
+        let existingStores = [];
+        try {
+          const checkDb = await openDbExisting(dbDump.name);
+          existingVersion = checkDb.version || 1;
+          existingStores = Array.from(checkDb.objectStoreNames || []);
+          checkDb.close();
+        } catch {}
+
+        const missingStores = stores.filter((s) => !existingStores.includes(s.name));
+        const targetVersion =
+          missingStores.length > 0
+            ? Math.max(existingVersion + 1, Number(dbDump.version || 1))
+            : Math.max(existingVersion, Number(dbDump.version || 1));
+
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open(dbDump.name, targetVersion);
+          req.onupgradeneeded = () => {
+            const upgradeDb = req.result;
+            for (const s of stores) {
+              let store;
+              if (!upgradeDb.objectStoreNames.contains(s.name)) {
+                const opts = {};
+                if (s.keyPath !== null && s.keyPath !== undefined) opts.keyPath = s.keyPath;
+                if (s.autoIncrement) opts.autoIncrement = true;
+                store = upgradeDb.createObjectStore(s.name, opts);
+              } else {
+                store = req.transaction.objectStore(s.name);
+              }
+              if (Array.isArray(s.indexes)) {
+                for (const idx of s.indexes) {
+                  if (idx && idx.name && !store.indexNames.contains(idx.name)) {
+                    try {
+                      store.createIndex(idx.name, idx.keyPath, {
+                        unique: Boolean(idx.unique),
+                        multiEntry: Boolean(idx.multiEntry),
+                      });
+                    } catch {}
+                  }
+                }
+              }
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error || new Error('Failed to open DB for import: ' + dbDump.name));
+          req.onblocked = () => reject(new Error('Database blocked (close open games first): ' + dbDump.name));
+        });
+
+        let recordsRestored = 0;
+        try {
+          for (const s of stores) {
+            if (!db.objectStoreNames.contains(s.name)) continue;
+            const records = Array.isArray(s.records) ? s.records : [];
+            await new Promise((resolve, reject) => {
+              const tx = db.transaction(s.name, 'readwrite');
+              const store = tx.objectStore(s.name);
+              if (mode === 'replace') {
+                store.clear();
+              }
+              const usesInlineKey = store.keyPath !== null && store.keyPath !== undefined;
+              for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
+                const value = deserializeValue(rec.value, 0);
+                if (usesInlineKey) {
+                  store.put(value);
+                } else {
+                  const key = deserializeValue(rec.key, 0);
+                  if (key !== undefined && key !== null) {
+                    store.put(value, key);
+                  } else {
+                    store.put(value);
+                  }
+                }
+                recordsRestored++;
+              }
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => reject(tx.error || new Error('Transaction failed on ' + s.name));
+            });
+          }
+        } finally {
+          try { db.close(); } catch {}
+        }
+
+        return { records: recordsRestored, warning: null };
+      }
+
+      async function importAllSaves(data, mode) {
+        const importMode = mode === 'replace' ? 'replace' : 'merge';
+        const warnings = [];
+        let localStorageRestored = 0;
+        let cookiesRestored = 0;
+        let databasesRestored = 0;
+        let recordsRestored = 0;
+
+        if (data && data.localStorage && typeof data.localStorage === 'object') {
+          try {
+            if (importMode === 'replace') {
+              localStorage.clear();
+            }
+            const entries = Object.entries(data.localStorage);
+            for (let i = 0; i < entries.length; i++) {
+              const [k, v] = entries[i];
+              if (typeof k === 'string' && v !== undefined && v !== null) {
+                localStorage.setItem(k, String(v));
+                localStorageRestored++;
+              }
+            }
+          } catch (err) {
+            warnings.push('localStorage restore issue: ' + (err && err.message ? err.message : String(err)));
+          }
+        }
+
+        if (data && data.cookies && typeof data.cookies === 'object') {
+          try {
+            const entries = Object.entries(data.cookies);
+            for (let i = 0; i < entries.length; i++) {
+              const [k, v] = entries[i];
+              if (k) {
+                document.cookie = k + '=' + v + '; path=/; max-age=31536000; SameSite=Lax';
+                cookiesRestored++;
+              }
+            }
+          } catch {}
+        }
+
+        if (data && Array.isArray(data.indexedDB) && typeof indexedDB !== 'undefined') {
+          for (let i = 0; i < data.indexedDB.length; i++) {
+            const dbDump = data.indexedDB[i];
+            try {
+              const res = await restoreIndexedDb(dbDump, importMode);
+              databasesRestored++;
+              recordsRestored += res.records;
+              if (res.warning) warnings.push(res.warning);
+            } catch (err) {
+              warnings.push('DB ' + (dbDump && dbDump.name ? dbDump.name : '?') + ': ' + (err && err.message ? err.message : String(err)));
+            }
+          }
+        }
+
+        return {
+          origin: location.origin,
+          mode: importMode,
+          localStorageRestored,
+          cookiesRestored,
+          databasesRestored,
+          recordsRestored,
+          warnings,
+        };
+      }
+
+      window.addEventListener('message', async function (event) {
+        const msg = event && event.data;
+        if (!msg || msg.type !== REQ_TYPE || !msg.requestId) return;
+
+        const reply = (ok, payload, error) => {
+          try {
+            const targetOrigin = event.origin && event.origin !== 'null' ? event.origin : '*';
+            event.source.postMessage(
+              {
+                type: RES_TYPE,
+                requestId: msg.requestId,
+                ok,
+                payload: payload || null,
+                error: error || null,
+              },
+              targetOrigin
+            );
+          } catch {}
+        };
+
+        try {
+          if (msg.action === 'PING') {
+            reply(true, {
+              origin: location.origin,
+              version: BRIDGE_VERSION,
+              localStorageCount: (function () { try { return localStorage.length; } catch { return 0; } })(),
+              supportsIndexedDB: typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function',
+            });
+            return;
+          }
+
+          if (msg.action === 'STATS') {
+            const stats = await getStorageStats();
+            reply(true, stats);
+            return;
+          }
+
+          if (msg.action === 'EXPORT') {
+            const dump = await exportAllSaves();
+            reply(true, dump);
+            return;
+          }
+
+          if (msg.action === 'IMPORT') {
+            const result = await importAllSaves(msg.payload, msg.mode);
+            reply(true, result);
+            return;
+          }
+
+          reply(false, null, 'Unknown save bridge action: ' + String(msg.action));
+        } catch (err) {
+          reply(false, null, err && err.message ? err.message : String(err));
+        }
+      });
+
+      // Notify parent if embedded in an iframe that bridge is ready
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(
+            {
+              type: 'URN_SAVE_BRIDGE_READY',
+              origin: location.origin,
+              version: BRIDGE_VERSION,
+            },
+            '*'
+          );
+        }
+      } catch {}
+    })();
+  </script>
+</body>
+</html>
